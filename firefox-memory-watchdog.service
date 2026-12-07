@@ -1,0 +1,10 @@
+[Unit]
+Description=Kill the largest Firefox tabs when Firefox nears its memory limit
+
+[Service]
+ExecStart=%h/.local/bin/firefox-memory-watchdog --watch
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

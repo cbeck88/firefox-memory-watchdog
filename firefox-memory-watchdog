@@ -1,0 +1,95 @@
+#!/bin/bash
+# Kills the largest Firefox tab processes when Firefox nears its cgroup memory limit.
+#
+# Usage: firefox-memory-watchdog [--watch]
+#   --watch   Check every INTERVAL seconds instead of once.
+#
+# Environment:
+#   START_PCT  Start killing when tab memory reaches this percentage of memory.high (default 90).
+#   STOP_PCT   Stop killing when tab memory falls below this percentage (default 70).
+#   MAX_KILLS  Most processes to kill in one pass (default 10).
+#   INTERVAL   Seconds between checks with --watch (default 15).
+#   DRY_RUN    Set to 1 to print the processes instead of killing them.
+
+set -u
+shopt -s nullglob
+
+START_PCT=${START_PCT:-90}
+STOP_PCT=${STOP_PCT:-70}
+MAX_KILLS=${MAX_KILLS:-10}
+INTERVAL=${INTERVAL:-15}
+DRY_RUN=${DRY_RUN:-0}
+
+# Prints the anonymous memory of a cgroup in bytes. Tab heaps are anonymous memory.
+anon_bytes() {
+    awk '$1 == "anon" {print $2}' "$1/memory.stat"
+}
+
+# Succeeds if the process is a web content process. The main process, the
+# extensions process and the privileged content process have other names.
+is_tab_process() {
+    local comm
+    comm=$(cat "/proc/$1/comm" 2>/dev/null) || return 1
+    [ "$comm" = "Isolated Web Co" ] || [ "$comm" = "Web Content" ]
+}
+
+# Prints "<kB> <pid>" for each tab process in the cgroup, largest first.
+# The size is resident anonymous memory plus swap.
+tab_processes() {
+    local pid
+    while read -r pid; do
+        is_tab_process "$pid" || continue
+        awk -v pid="$pid" '/^RssAnon:|^VmSwap:/ {kb += $2} END {print kb, pid}' "/proc/$pid/status" 2>/dev/null
+    done < "$1/cgroup.procs" | sort -rn
+}
+
+check_scope() {
+    local scope=$1 high start stop anon killed=0 kb pid
+    high=$(cat "$scope/memory.high" 2>/dev/null) || return 0
+    [ "$high" = max ] && return 0
+    start=$((high * START_PCT / 100))
+    stop=$((high * STOP_PCT / 100))
+    anon=$(anon_bytes "$scope")
+    [ "${anon:-0}" -lt "$start" ] && return 0
+
+    echo "Firefox tab memory is $((anon >> 20)) MiB, limit $((high >> 20)) MiB: freeing down to $((stop >> 20)) MiB."
+    while read -r kb pid; do
+        [ "$killed" -ge "$MAX_KILLS" ] && break
+        if [ "$DRY_RUN" = 1 ]; then
+            # A dry run frees nothing, so estimate the effect of each kill.
+            [ "$anon" -lt "$stop" ] && break
+            echo "Would kill tab process $pid ($((kb >> 10)) MiB)."
+            anon=$((anon - kb * 1024))
+        else
+            [ "$(anon_bytes "$scope")" -lt "$stop" ] && break
+            # The PID may have been reused since the list was built.
+            is_tab_process "$pid" || continue
+            kill -9 "$pid" 2>/dev/null || continue
+            echo "Killed tab process $pid ($((kb >> 10)) MiB)."
+            sleep 1
+        fi
+        killed=$((killed + 1))
+    done < <(tab_processes "$scope")
+
+    if [ "$DRY_RUN" != 1 ] && [ "$killed" -gt 0 ]; then
+        notify-send "Firefox memory watchdog" \
+            "Firefox neared its memory limit. Killed the $killed largest tab processes; reload the crashed tabs to restore them." \
+            2>/dev/null || true
+    fi
+}
+
+check_all() {
+    local scope
+    for scope in "/sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/app.slice"/snap.firefox.firefox-*.scope; do
+        check_scope "$scope"
+    done
+}
+
+if [ "${1:-}" = --watch ]; then
+    while :; do
+        check_all
+        sleep "$INTERVAL"
+    done
+else
+    check_all
+fi
